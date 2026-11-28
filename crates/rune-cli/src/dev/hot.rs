@@ -275,11 +275,6 @@ pub fn run_hot(cfg: &ResolvedDevConfig, dx_path: &Path) -> Result<(), CliError> 
             cfg.bin.as_deref(),
         )?;
 
-        // A build writes `Cargo.lock` into the mirror. If the project has none, copy it back:
-        // a git dependency without a lock re-resolves its whole graph on every cold start, which
-        // is minutes for a Rune app.
-        restore_lock_file(&mirror_dir, &layout.crate_key, &cfg.meta.crate_dir);
-
         let dx_cwd = join_posix(&mirror_dir, &layout.crate_key);
         let dx_args = build_dx_args(cfg);
 
@@ -366,25 +361,6 @@ pub fn run_hot(cfg: &ResolvedDevConfig, dx_path: &Path) -> Result<(), CliError> 
     }
 }
 
-/// Copies a `Cargo.lock` the build wrote in the mirror back into the project.
-///
-/// Only when the project has no lock of its own: an existing one is the user's, and overwriting
-/// it would change versions they pinned. Mirrors are throwaway, so this is the only file worth
-/// bringing back.
-fn restore_lock_file(mirror_dir: &Path, crate_key: &str, crate_dir: &Path) {
-    let dest = crate_dir.join("Cargo.lock");
-    if dest.exists() {
-        return;
-    }
-    let src = join_posix(&join_posix(mirror_dir, crate_key), "Cargo.lock");
-    if !src.is_file() {
-        return;
-    }
-    if let Ok(bytes) = std::fs::read(&src) {
-        drop(std::fs::write(&dest, bytes));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,34 +399,6 @@ mod tests {
             profile.join("build/wgpu/abc/fingerprint").exists(),
             "a third-party crate must keep its fingerprint"
         );
-        drop(std::fs::remove_dir_all(&root));
-    }
-    #[test]
-    fn restores_a_lock_only_when_the_project_has_none() {
-        let root = std::env::temp_dir().join(format!(
-            "rune-cli-lock-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let mirror = root.join("mirror");
-        let crate_dir = root.join("app");
-        std::fs::create_dir_all(mirror.join("app")).unwrap();
-        std::fs::create_dir_all(&crate_dir).unwrap();
-        std::fs::write(mirror.join("app").join("Cargo.lock"), b"generated").unwrap();
-
-        restore_lock_file(&mirror, "app", &crate_dir);
-        assert_eq!(
-            std::fs::read(crate_dir.join("Cargo.lock")).unwrap(),
-            b"generated",
-            "a project without a lock receives the one the build made"
-        );
-
-        // An existing lock is the user's: pinning versions is the point of it.
-        std::fs::write(crate_dir.join("Cargo.lock"), b"mine").unwrap();
-        std::fs::write(mirror.join("app").join("Cargo.lock"), b"generated").unwrap();
-        restore_lock_file(&mirror, "app", &crate_dir);
-        assert_eq!(std::fs::read(crate_dir.join("Cargo.lock")).unwrap(), b"mine");
-
         drop(std::fs::remove_dir_all(&root));
     }
 }

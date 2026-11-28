@@ -1,6 +1,6 @@
 //! Guarded live hot-patching loop powered by Dioxus CLI (`dx` 0.7.10) and the embedded AST guard.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::CliError;
 use crate::config::ResolvedDevConfig;
 use crate::dev::mirror::{
-    atomic_write, default_target_dir_for, discover_layout, join_posix, mirror_dir_for, sync_mirror,
+    atomic_write, discover_layout, join_posix, mirror_dir_for, sync_mirror,
     touch_bin_entries,
 };
 use crate::dev::proc::ChildGuard;
@@ -103,6 +103,78 @@ pub fn classify_change(
     })
 }
 
+/// Returns whether a restart reason names a manifest whose edit can change the feature set.
+fn touches_manifest(reason: &str) -> bool {
+    reason.contains("Cargo.toml") || reason.contains("Cargo.lock")
+}
+
+/// Drops the fingerprints of the Rune crates after a manifest edit.
+///
+/// `Cargo.toml` and `Cargo.lock` decide which features each crate compiles with, and a feature
+/// change is exactly the kind of edit cargo records in a fingerprint. Restarting `dx` alone is
+/// not enough here: the mirror keeps its own lock, so the new feature set can miss the rebuild
+/// and the app keeps running the previous build (a `segmenter-dictionaries` addition, say, then
+/// never takes effect). Removing the Rune crates' fingerprints forces them to recompile while
+/// leaving third-party dependencies cached.
+fn invalidate_rune_fingerprints(target_dir: &Path) {
+    for profile in profile_dirs(target_dir) {
+        let build_dir = profile.join("build");
+        for entry in std::fs::read_dir(&build_dir).into_iter().flatten().flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if !name.starts_with("rune") {
+                continue;
+            }
+            for unit in std::fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+                let unit_path = unit.path();
+                // A unit with a sibling `run` directory is a build script; keep it so build
+                // scripts are not re-run.
+                if !unit_path.join("run").exists() {
+                    drop(std::fs::remove_dir_all(unit_path.join("fingerprint")));
+                }
+            }
+        }
+    }
+}
+
+/// Collects `<target>/<profile>` and `<target>/<triple>/<profile>` directories that exist.
+fn profile_dirs(target_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for entry in std::fs::read_dir(target_dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        dirs.push(path.clone());
+        for inner in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+            if inner.path().is_dir() {
+                dirs.push(inner.path());
+            }
+        }
+    }
+    dirs
+}
+
+/// Quotes one argument so `shell_words::split` reads it back as a single value.
+///
+/// `dx` re-parses `--cargo-args` with `shell_words`, which strips quotes unless they survive in
+/// the string itself.
+fn shell_quote(arg: &str) -> String {
+    // Only characters that would otherwise change how the string splits or interpolates.
+    let needs_quotes = arg.is_empty()
+        || arg.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '\u{22}' | '\u{5C}' | '\u{24}' | '\u{60}')
+        });
+    if !needs_quotes {
+        return arg.to_string();
+    }
+    // Backslashes stay as they are; only an embedded quote needs escaping inside quotes.
+    let escaped = arg.replace('\u{22}', "\\\"");
+    let quote = '\u{22}';
+    format!("{quote}{escaped}{quote}")
+}
+
 /// Constructs the exact `dx serve` command-line arguments for a guarded Rune hot-patch session.
 pub fn build_dx_args(cfg: &ResolvedDevConfig) -> Vec<String> {
     let mut features = vec!["hot".to_string()];
@@ -119,8 +191,12 @@ pub fn build_dx_args(cfg: &ResolvedDevConfig) -> Vec<String> {
         "server".to_string(),
         "--open".to_string(),
         "false".to_string(),
+        // Keep dx's TUI: it draws the build progress list and per-crate `Compiling` lines, and
+        // with a cold target dir that build runs for minutes. Its raw-mode teardown is handled
+        // by `ChildGuard::stop`, which asks dx to exit the way `ctrl+c` would before falling
+        // back to a tree kill and an explicit terminal restore.
         "--interactive".to_string(),
-        "false".to_string(),
+        "true".to_string(),
         "--addr".to_string(),
         "127.0.0.1".to_string(),
         "--port".to_string(),
@@ -144,7 +220,15 @@ pub fn build_dx_args(cfg: &ResolvedDevConfig) -> Vec<String> {
             cargo_args.push("--config".to_string());
             cargo_args.push((*item).to_string());
         }
-        args.push(format!("--cargo-args={}", cargo_args.join(" ")));
+        // dx re-splits this with `shell_words`, so each item must keep the quotes a shell would
+        // give it. A plain space-join drops the quotes around `inherits="dev"` and cargo rejects
+        // the profile with `string values must be quoted, expected literal string`.
+        let joined = cargo_args
+            .iter()
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        args.push(format!("--cargo-args={joined}"));
     }
 
     if !cfg.app_args.is_empty() {
@@ -158,10 +242,14 @@ pub fn build_dx_args(cfg: &ResolvedDevConfig) -> Vec<String> {
 /// edits.
 pub fn run_hot(cfg: &ResolvedDevConfig, dx_path: &Path) -> Result<(), CliError> {
     let mirror_dir = mirror_dir_for(&cfg.meta.manifest_path);
+    // `dx` runs from the source mirror, so cargo's own default would put the build inside the
+    // mirror and each project would rebuild from scratch under a cache path. Point it at the real
+    // crate's `target/` instead: that is where a plain `cargo build` or `dx serve` in the project
+    // writes, and it is the one place the hot-patch wrapper's captures are looked for.
     let target_dir = cfg
         .target_dir
         .clone()
-        .unwrap_or_else(|| default_target_dir_for(&cfg.meta.manifest_path));
+        .unwrap_or_else(|| cfg.meta.crate_dir.join("target"));
 
     println!(
         "rune dev: guarded hot reload for `{}` (port {}, patch: {})",
@@ -196,9 +284,9 @@ pub fn run_hot(cfg: &ResolvedDevConfig, dx_path: &Path) -> Result<(), CliError> 
             .env("RUSTC_WRAPPER", "")
             .env("CARGO_INCREMENTAL", "1")
             .env("CARGO_BUILD_JOBS", cfg.jobs.to_string())
-            .env("CARGO_TARGET_DIR", &target_dir)
             .env("RUNE_DEV_GUARDED", "1")
             .env("RUNE_HOT", "1");
+        cmd.env("CARGO_TARGET_DIR", &target_dir);
 
         let mut child = ChildGuard::spawn(&mut cmd).map_err(|err| {
             CliError::new(format!(
@@ -259,10 +347,58 @@ pub fn run_hot(cfg: &ResolvedDevConfig, dx_path: &Path) -> Result<(), CliError> 
                 ChangeDecision::Restart { reason } => {
                     println!("rune dev: restart needed: {reason}");
                     println!("rune dev: rebuilding and relaunching...");
+                    // A manifest edit can change which features every crate compiles with,
+                    // and the mirror's own lock would otherwise let cargo reuse the previous
+                    // build. Invalidate the Rune crates so the new feature set takes effect.
+                    if touches_manifest(&reason) {
+                        invalidate_rune_fingerprints(&target_dir);
+                    }
                     child.stop();
                     break;
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_edits_are_recognised_by_their_restart_reason() {
+        assert!(touches_manifest("outside --patch globs: external/app/Cargo.toml"));
+        assert!(touches_manifest("files added/removed: external/app/Cargo.lock"));
+        assert!(!touches_manifest(
+            "outside --patch globs: external/app/src/view.rs"
+        ));
+    }
+
+    #[test]
+    fn invalidating_keeps_third_party_fingerprints() {
+        let root = std::env::temp_dir().join(format!(
+            "rune-cli-fingerprints-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let profile = root.join("x86_64-pc-windows-msvc").join("rune-hot");
+        for name in ["rune-text", "wgpu"] {
+            let unit = profile.join("build").join(name).join("abc");
+            std::fs::create_dir_all(unit.join("fingerprint")).unwrap();
+        }
+
+        invalidate_rune_fingerprints(&root);
+
+        assert!(
+            !profile
+                .join("build/rune-text/abc/fingerprint")
+                .exists(),
+            "a Rune crate must lose its fingerprint"
+        );
+        assert!(
+            profile.join("build/wgpu/abc/fingerprint").exists(),
+            "a third-party crate must keep its fingerprint"
+        );
+        drop(std::fs::remove_dir_all(&root));
     }
 }

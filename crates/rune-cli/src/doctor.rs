@@ -40,7 +40,7 @@ pub fn run(opts: &DoctorArgs) -> Result<(), CliError> {
         DxStatus::Ready { path, version } => {
             if cfg!(windows) {
                 println!(
-                    "[warn] dx: {version} ({}) — live dylib patching is experimental on Windows; `rune dev` defaults to watch-and-restart (pass `--mode hot` to opt in)",
+                    "[warn] dx: {version} ({}) — live dylib patching is experimental on Windows; `rune dev` uses it when `[features] hot` is present (pass `--mode restart` to force watch-and-restart)",
                     path.display()
                 );
             } else {

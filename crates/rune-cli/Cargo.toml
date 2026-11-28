@@ -17,5 +17,10 @@ serde_json = { workspace = true }
 syn = { version = "2", features = ["full", "visit", "visit-mut"] }
 toml_edit = "0.25"
 
+[target.'cfg(windows)'.dependencies]
+# `GenerateConsoleCtrlEvent` is the only way to deliver a real ctrl+c to `dx`, whose own TUI
+# teardown runs on it. Closing stdin or terminating the process skips that teardown.
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Console"] }
+
 [lints]
 workspace = true

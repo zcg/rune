@@ -1,6 +1,8 @@
 //! Cross-platform CLI for creating, checking, and running Rune apps with guarded hot reload.
 
-#![forbid(unsafe_code)]
+// One Windows FFI call in `dev::proc` delivers a real ctrl+c to `dx` so its TUI can restore the
+// terminal. Everything else in this crate is safe Rust; see that module before adding more.
+#![allow(unsafe_code)]
 
 pub mod args;
 pub mod config;

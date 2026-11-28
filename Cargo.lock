@@ -3918,6 +3918,7 @@ dependencies = [
  "serde_json",
  "syn 2.0.119",
  "toml_edit",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

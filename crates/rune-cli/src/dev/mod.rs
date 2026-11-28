@@ -58,13 +58,6 @@ pub fn select_mode(
             }
         }
         DevMode::Auto => {
-            if is_windows {
-                return Ok(SelectedMode::Restart {
-                    reason: Some(
-                        "running in watch-and-restart mode on Windows (live dylib patching via dx 0.7.10 is experimental on Windows; pass --mode hot to opt in)".to_string(),
-                    ),
-                });
-            }
             if !has_hot_feature {
                 return Ok(SelectedMode::Restart {
                     reason: Some(

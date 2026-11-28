@@ -205,11 +205,14 @@ fn dev_mode_selection_handles_windows_missing_dx_and_explicit_modes() {
         }
     );
 
-    // Auto on Windows defaults to watch-and-restart even if dx is installed
-    assert!(matches!(
+    // Auto on Windows honours an installed dx, matching macOS/Linux
+    assert_eq!(
         select_mode(DevMode::Auto, true, true, &ready).unwrap(),
-        SelectedMode::Restart { reason: Some(_) }
-    ));
+        SelectedMode::Hot {
+            dx_path: PathBuf::from("/usr/local/bin/dx"),
+            windows_opt_in_notice: false,
+        }
+    );
 
     // Explicit --mode hot on Windows honors opt-in with notice
     assert_eq!(

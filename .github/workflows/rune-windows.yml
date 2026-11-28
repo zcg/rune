@@ -33,6 +33,18 @@ jobs:
         with:
           shared-key: rune-cli-windows
 
+      - name: Resolve an upstream commit for the generated pin
+        shell: pwsh
+        run: |
+          # `rune new` writes `rev = DEFAULT_REV` into the app it generates, where DEFAULT_REV is
+          # this build's HEAD. That HEAD is fork-only, so cargo cannot fetch it from the upstream
+          # URL the template uses. Pin the upstream dev tip instead: the CLI fixes live in this
+          # binary, and the app only needs the library.
+          $sha = git ls-remote https://github.com/anomalyco/rune refs/heads/dev | ForEach-Object { ($_ -split "`t")[0] }
+          if (-not $sha) { throw "could not resolve upstream dev" }
+          Write-Output "pinning generated apps to $sha"
+          "RUNE_CLI_REV=$sha" | Out-File -Encoding ascii -Append $env:GITHUB_ENV
+
       - name: Build rune
         run: cargo build --release -p rune-cli
 

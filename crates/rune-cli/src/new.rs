@@ -158,12 +158,39 @@ pub fn run(opts: &NewArgs) -> Result<(), CliError> {
             .ok();
     }
 
+    // Write `Cargo.lock` here rather than leaving it to the first build.
+    //
+    // Without a lock, cargo resolves every reachable version on each `cargo metadata` call,
+    // which is one HTTP request per package against the sparse index: minutes for an app that
+    // pulls in a GUI stack, and `cargo metadata` is the first thing `rune dev` runs. With a lock
+    // that same call reads the file and returns in seconds. Doing it once here is the difference
+    // between a first build that works and one that looks hung.
+    generate_lockfile(&target_dir);
+
     println!("Created Rune app `{pkg_name}` in {}", opts.target.display());
     println!();
     println!("Next steps:");
     println!("  cd {}", opts.target.display());
     println!("  rune dev");
     Ok(())
+}
+
+/// Resolves and writes the new project's `Cargo.lock`.
+///
+/// Best effort: a failure here leaves the project exactly as it was before the lock existed,
+/// and the first build pays the resolution cost instead. The message says so rather than
+/// reporting an error for something the user did not ask for.
+fn generate_lockfile(target_dir: &Path) {
+    println!("Resolving dependencies (this writes Cargo.lock, and takes a while the first time)...");
+    let status = Command::new("cargo")
+        .args(["generate-lockfile"])
+        .current_dir(target_dir)
+        .status();
+    if !matches!(status, Ok(s) if s.success()) {
+        println!(
+            "Could not resolve dependencies now; the first build will do it instead."
+        );
+    }
 }
 
 /// Renders the generated project's `Cargo.toml`.

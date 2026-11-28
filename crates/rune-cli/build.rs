@@ -14,6 +14,14 @@ const FALLBACK_PATCHES: &[&str] = &[
     "accesskit_macos",
 ];
 
+/// Upstream commit used when the tip cannot be read at build time.
+///
+/// `rune new` writes this revision into every project it creates, so it has to exist in
+/// `https://github.com/anomalyco/rune`. This is a commit that does. It is only a fallback for an
+/// offline or rate-limited build: a stale pinned revision still builds, while a revision that is
+/// not in the repository makes every generated project fail to resolve its own dependencies.
+const FALLBACK_REV: &str = "7e3d2662b4b2ded3d350cbb6cb46db79d2fc2dd3";
+
 fn main() {
     println!("cargo:rerun-if-env-changed=RUNE_CLI_REV");
 
@@ -33,12 +41,21 @@ fn main() {
 
     println!("cargo:rustc-env=RUNE_DEFAULT_PATCHES={}", patches.join(","));
 
+    // Pin generated projects to upstream `dev`, never to this checkout's HEAD.
+    //
+    // The revision `rune new` writes has to exist in the repository the generated project fetches
+    // from. A CLI built from a fork, or from a working tree with uncommitted changes, has a HEAD
+    // that is not there, and the new project then fails with `fatal: remote error: upload-pack:
+    // not our ref`. Upstream's tip always exists, and an app is not meant to track the CLI's build
+    // anyway. The prebuilt binaries in the release workflow avoid the network call entirely.
+    //
+    // `RUNE_CLI_REV` overrides it for a fork whose projects should follow that fork.
     let rev = std::env::var_os("RUNE_CLI_REV")
         .and_then(|v| v.into_string().ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| git_head_rev(&manifest_dir))
-        .unwrap_or_default();
+        .or_else(upstream_dev_rev)
+        .unwrap_or_else(|| FALLBACK_REV.to_string());
 
     println!("cargo:rustc-env=RUNE_DEFAULT_REV={rev}");
 }
@@ -65,38 +82,19 @@ fn parse_patch_keys(toml_text: &str) -> Vec<String> {
     keys
 }
 
-fn git_head_rev(dir: &PathBuf) -> Option<String> {
-    if let Ok(out) = Command::new("git")
-        .args(["rev-parse", "--git-path", "HEAD"])
-        .current_dir(dir)
-        .output()
-        && out.status.success()
-    {
-        let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !head.is_empty() {
-            let head_path = PathBuf::from(&head);
-            let resolved = if head_path.is_absolute() {
-                head_path
-            } else {
-                dir.join(head_path)
-            };
-            if resolved.is_file() {
-                println!("cargo:rerun-if-changed={}", resolved.display());
-            }
-        }
-    }
+/// The commit at the tip of upstream `dev`, or `None` when the build has no network.
+fn upstream_dev_rev() -> Option<String> {
     let out = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(dir)
+        .args([
+            "ls-remote",
+            "https://github.com/anomalyco/rune",
+            "refs/heads/dev",
+        ])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if sha.len() >= 7 && sha.chars().all(|c| c.is_ascii_hexdigit()) {
-        Some(sha)
-    } else {
-        None
-    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.split_whitespace().next().map(|s| s.to_string())
 }

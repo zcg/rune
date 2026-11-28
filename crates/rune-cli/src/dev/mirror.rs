@@ -178,11 +178,25 @@ pub fn cache_root() -> PathBuf {
     env::temp_dir().join("rune-dev")
 }
 
-/// Computes a stable short hash directory name for `manifest_path`.
+/// Computes the source mirror directory for `manifest_path`.
+///
+/// The mirror is a throwaway copy of the project that `dx` compiles, so that hot patching never
+/// edits or re-timestamps the user's real sources, and so an enclosing `[workspace]` cannot
+/// absorb an app that stands on its own. It lives under `<crate>/target/` because that directory
+/// is already ignored by git and already means "build artifacts". Putting it in the user cache
+/// instead keeps a generated `Cargo.lock` out of the project, so each cold start re-resolves the
+/// whole dependency graph, and puts every project's copy on the system drive.
+///
+/// `RUNE_DEV_MIRROR_DIR` overrides the location, for the case the cache was built for: several
+/// checkouts sharing one source tree.
 pub fn mirror_dir_for(manifest_path: &Path) -> PathBuf {
     let hash = blake3::hash(manifest_path.to_string_lossy().as_bytes());
     let short = &hash.to_hex()[..12];
-    cache_root().join(format!("mirror-{short}"))
+    if let Some(explicit) = env::var_os("RUNE_DEV_MIRROR_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(explicit).join(format!("mirror-{short}"));
+    }
+    let crate_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+    crate_dir.join("target").join("rune-mirror").join(short)
 }
 
 /// Default Cargo target directory for hot-patch builds of `manifest_path`.

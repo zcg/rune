@@ -174,6 +174,22 @@ crate-type = [\"cdylib\", \"rlib\"]
     } else {
         ""
     };
+    // Rune's own `Cargo.toml` carries this split for its workspace: full DWARF on every
+    // dependency made a single debug build use 18-23 GB of RAM, and on Android that DWARF also
+    // lands in the APK, which the platform stores uncompressed (a full-DWARF `.so` is ~1 GB).
+    // Line tables for this crate keep `file:line` in panics and backtraces; the dependencies keep
+    // `.symtab`, so a crash still names the function.
+    let dev_profile = if android {
+        "# Debug symbols for Rune and its dependencies are most of a debug build's RAM, link\n\
+# time and APK. Line tables for this crate keep `file:line` in panics and backtraces;\n\
+# delete both lines for full DWARF and debugger variable inspection.\n\
+[profile.dev]\n\
+        debug = \"line-tables-only\"\n\n\
+[profile.dev.package.\"*\"]\n\
+        debug = false\n\n"
+    } else {
+        ""
+    };
     write!(
         out,
         "[package]
@@ -225,6 +241,7 @@ hot = [\"rune/hot\"]
         }
     }
 
+    out.push_str(dev_profile);
     out.push_str(
         "
 [profile.rune-hot]

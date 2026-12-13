@@ -349,6 +349,12 @@ fn rune_new_android_scaffolds_cdylib_manifest_and_jni_entry() {
     let manifest = fs::read_to_string(app_dir.join("Cargo.toml")).unwrap();
     assert!(manifest.contains("[lib]"));
     assert!(manifest.contains(r#"crate-type = ["cdylib", "rlib"]"#));
+    // Debug symbols dominate a debug Android build's RAM, link time and APK; the scaffold emits
+    // the same split Rune's own `Cargo.toml` uses so the generated app does not start at ~1 GB.
+    assert!(manifest.contains("[profile.dev]"));
+    assert!(manifest.contains(r#"debug = "line-tables-only""#));
+    assert!(manifest.contains("[profile.dev.package.\"*\"]"));
+    assert!(manifest.contains("debug = false"));
 
     let android_manifest = fs::read_to_string(app_dir.join("AndroidManifest.xml")).unwrap();
     assert!(android_manifest.contains(r#"package="dev.rune.my_app""#));

@@ -71,6 +71,7 @@ fn args_parse_all_commands_and_cargo_subcommand_prefix() {
             force: false,
             no_git: true,
             no_lockfile: true,
+            android: false,
         })
     );
 
@@ -264,6 +265,7 @@ fn rune_new_scaffolds_valid_pinned_project_and_passes_pin_checks() {
         force: false,
         no_git: true,
         no_lockfile: true,
+        android: false,
     })
     .unwrap();
 
@@ -296,12 +298,83 @@ fn rune_new_scaffolds_valid_pinned_project_and_passes_pin_checks() {
         force: false,
         no_git: true,
         no_lockfile: true,
+        android: false,
     }).is_err());
 
     assert!(validate_package_name("good-app_1").is_ok());
     assert!(validate_package_name("1bad").is_err());
     assert!(validate_package_name("match").is_err());
     assert!(validate_package_name("bad name").is_err());
+}
+
+#[test]
+fn rune_new_android_scaffolds_cdylib_manifest_and_jni_entry() {
+    let tmp = TempDir::new("new-android");
+    let app_dir = tmp.path().join("my-app");
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    new::run(&NewArgs {
+        target: app_dir.clone(),
+        name: None,
+        rev: Some(rev.to_string()),
+        git: None,
+        rune_path: None,
+        force: false,
+        no_git: true,
+        no_lockfile: true,
+        android: true,
+    })
+    .unwrap();
+
+    // Desktop entry point stays a binary; Android adds a cdylib sibling.
+    assert!(app_dir.join("src/app.rs").is_file());
+    assert!(app_dir.join("src/main.rs").is_file());
+    assert!(app_dir.join("src/lib.rs").is_file());
+
+    // Single source of truth: State/start live in app.rs, neither entry point
+    // redefines them.
+    let app = fs::read_to_string(app_dir.join("src/app.rs")).unwrap();
+    assert!(app.contains("pub struct State"));
+    assert!(app.contains("pub fn start()"));
+    assert_eq!(app.matches("pub struct State").count(), 1);
+
+    let main_rs = fs::read_to_string(app_dir.join("src/main.rs")).unwrap();
+    assert!(!main_rs.contains("pub struct State"));
+    assert!(main_rs.contains("app::start()"));
+
+    let lib = fs::read_to_string(app_dir.join("src/lib.rs")).unwrap();
+    assert!(lib.contains("rune::android_main!(app::start)"));
+    assert!(!lib.contains("pub struct State"));
+    assert!(lib.contains("pub use app::{State, start}"));
+
+    let manifest = fs::read_to_string(app_dir.join("Cargo.toml")).unwrap();
+    assert!(manifest.contains("[lib]"));
+    assert!(manifest.contains(r#"crate-type = ["cdylib", "rlib"]"#));
+
+    let android_manifest = fs::read_to_string(app_dir.join("AndroidManifest.xml")).unwrap();
+    assert!(android_manifest.contains(r#"package="dev.rune.my_app""#));
+    assert!(android_manifest.contains(r#"android:name="dev.rune.lib_name""#));
+    assert!(android_manifest.contains(r#"android:value="my_app""#));
+    assert!(android_manifest.contains("dev.rune.RuneActivity"));
+    assert!(android_manifest.contains(r#"android:theme="@android:style/Theme.DeviceDefault.NoActionBar""#));
+
+    // Without --android none of that is generated.
+    let plain = tmp.path().join("plain-app");
+    new::run(&NewArgs {
+        target: plain.clone(),
+        name: None,
+        rev: Some(rev.to_string()),
+        git: None,
+        rune_path: None,
+        force: false,
+        no_git: true,
+        no_lockfile: true,
+        android: false,
+    })
+    .unwrap();
+    assert!(!plain.join("src/lib.rs").exists());
+    assert!(!plain.join("src/app.rs").exists());
+    assert!(!plain.join("AndroidManifest.xml").exists());
+    assert!(!fs::read_to_string(plain.join("Cargo.toml")).unwrap().contains("[lib]"));
 }
 
 #[test]
@@ -404,6 +477,7 @@ fn pins_detects_missing_patch_mismatched_rev_and_lock_drift() {
             rev: Some("aaaaaaaaaaaa".to_string()),
         },
         &required,
+        false,
     );
     assert!(check_pins(&manifest, &required, None, None).unwrap().is_empty());
 

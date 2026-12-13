@@ -17,6 +17,7 @@ pub(super) fn parse_new(args: &[String]) -> Result<Command, CliError> {
     let mut force = false;
     let mut no_git = false;
     let mut no_lockfile = false;
+    let mut android = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -35,6 +36,7 @@ pub(super) fn parse_new(args: &[String]) -> Result<Command, CliError> {
             "--force" => force = true,
             "--no-git" => no_git = true,
             "--no-lockfile" => no_lockfile = true,
+            "--android" => android = true,
             other if other.starts_with('-') => {
                 return Err(usage_fmt(format_args!(
                     "unknown flag for `rune new`: {other}"
@@ -73,6 +75,7 @@ pub(super) fn parse_new(args: &[String]) -> Result<Command, CliError> {
         force,
         no_git,
         no_lockfile,
+        android,
     }))
 }
 

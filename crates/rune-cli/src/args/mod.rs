@@ -65,6 +65,7 @@ pub struct NewArgs {
     pub force: bool,
     pub no_git: bool,
     pub no_lockfile: bool,
+    pub android: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

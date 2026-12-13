@@ -15,6 +15,10 @@ Options:
   --force             Write into a non-empty target directory
   --no-git            Do not run `git init` in the new project
   --no-lockfile       Do not run `cargo generate-lockfile` after creating the project
+  --android           Scaffold for Android too: add a cdylib lib target with
+                      `rune::android_main!` and an `AndroidManifest.xml`
+                      (package `dev.rune.<name>`) so `rune android build` /
+                      `rune android run` work right away
   -h, --help          Show this help message
 ",
         Some("dev") => "Run a Rune application with guarded live hot reload (or watch-and-restart fallback).

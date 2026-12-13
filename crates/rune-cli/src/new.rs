@@ -106,14 +106,24 @@ pub fn run(opts: &NewArgs) -> Result<(), CliError> {
     fs::create_dir_all(&src_dir)
         .map_err(|err| error_fmt(format_args!("failed to create {}: {err}", src_dir.display())))?;
 
-    let manifest = render_cargo_toml(&pkg_name, &source, &patches);
+    let manifest = render_cargo_toml(&pkg_name, &source, &patches, opts.android);
     write_file(&target_dir.join("Cargo.toml"), &manifest)?;
     write_file(&target_dir.join("rune.toml"), &render_rune_toml(&pkg_name))?;
-    let main_rs = render_main_rs(&display_title(&pkg_name));
-    write_file(&src_dir.join("main.rs"), &main_rs)?;
+    let title = display_title(&pkg_name);
+    if opts.android {
+        write_file(&src_dir.join("app.rs"), &render_app_rs(&title))?;
+        write_file(&src_dir.join("main.rs"), &render_thin_main_rs())?;
+        write_file(&src_dir.join("lib.rs"), &render_lib_rs(&pkg_name))?;
+        write_file(
+            &target_dir.join("AndroidManifest.xml"),
+            &render_android_manifest(&pkg_name),
+        )?;
+    } else {
+        write_file(&src_dir.join("main.rs"), &render_main_rs(&title))?;
+    }
     write_file(&src_dir.join("view.rs"), RENDER_VIEW_RS)?;
     write_file(&target_dir.join(".gitignore"), "/target\n")?;
-    let readme = render_readme(&pkg_name, &source);
+    let readme = render_readme(&pkg_name, &source, opts.android);
     write_file(&target_dir.join("README.md"), &readme)?;
 
     if !opts.no_git && !target_dir.ancestors().any(|d| d.join(".git").exists()) {
@@ -134,30 +144,66 @@ pub fn run(opts: &NewArgs) -> Result<(), CliError> {
     }
 
     let target = opts.target.display();
-    println!("Created Rune app `{pkg_name}` in {target}\n\nNext steps:\n  cd {target}\n  rune dev");
+    if opts.android {
+        println!(
+            "Created Rune app `{pkg_name}` in {target} (with Android support)
+
+Next steps:
+  cd {target}
+  rune dev
+  rune android build --abi x86_64   # arm64-v8a for a real phone / arm64 emulator"
+        );
+    } else {
+        println!("Created Rune app `{pkg_name}` in {target}
+
+Next steps:
+  cd {target}
+  rune dev");
+    }
     Ok(())
 }
 
 /// Renders the generated project's `Cargo.toml`.
-pub fn render_cargo_toml(pkg_name: &str, source: &RuneSource, patches: &[String]) -> String {
+pub fn render_cargo_toml(pkg_name: &str, source: &RuneSource, patches: &[String], android: bool) -> String {
     let mut out = String::with_capacity(512 + pkg_name.len() + patches.len() * 96);
+    let lib_target = if android {
+        "[lib]
+crate-type = [\"cdylib\", \"rlib\"]
+
+"
+    } else {
+        ""
+    };
     write!(
         out,
-        "[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[features]\nhot = [\"rune/hot\"]\n\n[dependencies]\n"
+        "[package]
+name = \"{pkg_name}\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[features]
+hot = [\"rune/hot\"]
+
+{lib_target}[dependencies]
+"
     )
     .ok();
 
     match source {
         RuneSource::Git { url, rev } => {
             let spec = GitSpec(url, rev.as_deref());
-            writeln!(out, "rune = {spec}\n").ok();
+            writeln!(out, "rune = {spec}
+").ok();
             if rev.is_none() {
                 out.push_str(
-                    "# Tip: pin a specific `dev` commit with `rev = \"<sha>\"` so builds stay reproducible.\n",
+                    "# Tip: pin a specific `dev` commit with `rev = \"<sha>\"` so builds stay reproducible.
+",
                 );
             }
             out.push_str(
-                "# Cargo does not inherit [patch.crates-io] from dependencies; keep these on the same URL and rev as `rune`.\n[patch.crates-io]\n",
+                "# Cargo does not inherit [patch.crates-io] from dependencies; keep these on the same URL and rev as `rune`.
+[patch.crates-io]
+",
             );
             for patch in patches {
                 writeln!(out, "{patch} = {spec}").ok();
@@ -165,9 +211,12 @@ pub fn render_cargo_toml(pkg_name: &str, source: &RuneSource, patches: &[String]
         }
         RuneSource::LocalPath(root) => {
             let rune_crate = root.join("crates/rune");
-            writeln!(out, "rune = {{ path = \"{}\" }}\n", TomlPath(&rune_crate)).ok();
+            writeln!(out, "rune = {{ path = \"{}\" }}
+", TomlPath(&rune_crate)).ok();
             out.push_str(
-                "# Cargo does not inherit [patch.crates-io] from dependencies; match Rune's root Cargo.toml.\n[patch.crates-io]\n",
+                "# Cargo does not inherit [patch.crates-io] from dependencies; match Rune's root Cargo.toml.
+[patch.crates-io]
+",
             );
             for patch in patches {
                 let vendor = root.join("vendor").join(patch);
@@ -177,7 +226,18 @@ pub fn render_cargo_toml(pkg_name: &str, source: &RuneSource, patches: &[String]
     }
 
     out.push_str(
-        "\n[profile.rune-hot]\ninherits = \"dev\"\ndebug = 0\nincremental = true\n\n[profile.rune-hot.package.png]\nopt-level = 3\n\n[profile.rune-hot.package.fdeflate]\nopt-level = 3\n",
+        "
+[profile.rune-hot]
+inherits = \"dev\"
+debug = 0
+incremental = true
+
+[profile.rune-hot.package.png]
+opt-level = 3
+
+[profile.rune-hot.package.fdeflate]
+opt-level = 3
+",
     );
     out
 }
@@ -187,6 +247,160 @@ pub fn render_rune_toml(pkg_name: &str) -> String {
         "[dev]\npatch = [\"src/view.rs\", \"src/ui/**/*.rs\"]\nfeatures = []\nbin = \"{pkg_name}\"\n"
     )
 }
+
+/// Android manifest for `rune new --android`: package `dev.rune.<stem>`, the Rune
+/// Kotlin host activity, and `dev.rune.lib_name` pointing at the cdylib.
+pub fn render_android_manifest(pkg_name: &str) -> String {
+    let stem = pkg_name.replace('-', "_");
+    let title = display_title(pkg_name);
+    format!(
+        r##"<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.rune.{stem}"
+    android:versionCode="1"
+    android:versionName="0.1.0">
+
+    <uses-sdk
+        android:minSdkVersion="26"
+        android:targetSdkVersion="35" />
+
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <application
+        android:label="{title}"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:hasCode="true">
+        <uses-library
+            android:name="androidx.window.extensions"
+            android:required="false" />
+        <activity
+            android:name="dev.rune.RuneActivity"
+            android:exported="true"
+            android:windowSoftInputMode="adjustNothing"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density|fontScale|locale|layoutDirection">
+            <meta-data
+                android:name="dev.rune.lib_name"
+                android:value="{stem}" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <provider
+            android:name="dev.rune.RuneClipboardProvider"
+            android:authorities="dev.rune.{stem}.rune.clipboard"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+    </application>
+</manifest>
+"##
+    )
+}
+
+/// Shared application core for a dual-target (desktop + Android) app: the one
+/// `State`, one `start`, and the same `view`. Both `main.rs` (desktop binary)
+/// and `lib.rs` (Android cdylib) compile this file, so there is a single source
+/// of truth and no drift between the two entry points.
+fn render_app_rs(title: &str) -> String {
+    format!(
+        r#"//! Application core shared by the desktop binary and the Android cdylib.
+//! `State`, `start`, and the `view` in `src/view.rs` are compiled for both
+//! targets; only the entry points differ (`fn main` vs `JNI_OnLoad`).
+
+use rune::AppSpec;
+
+use crate::view;
+
+#[derive(Default)]
+pub struct State {{
+    pub on: bool,
+}}
+
+/// Builds and runs the app. Called from `fn main()` on desktop and from the
+/// JNI entry point on Android.
+pub fn start() {{
+    rune::App::new(AppSpec::<State> {{
+        scenes: &[("on", |s| s.on = true)],
+        ..AppSpec::new("{title}", (360.0, 220.0), State::default, view::view)
+    }})
+    .run();
+}}
+
+#[cfg(test)]
+mod tests {{
+    use super::*;
+    use rune::{{Env, Runtime}};
+
+    #[test]
+    fn tapping_the_switch_springs_the_knob_across() {{
+        let env = Env {{
+            system_dark: true,
+            scale: 2.0,
+        }};
+        let mut rt = Runtime::new(State::default(), view::view, (360.0, 220.0), env);
+        rt.frame(0.0);
+        let knob_x = |rt: &Runtime<State>| rt.presented("knob").unwrap().0[0];
+        let off = knob_x(&rt);
+
+        let (x, y) = rt.find("switch").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..6 {{
+            rt.frame(1.0 / 60.0);
+        }}
+        assert!(rt.state.on);
+        let mid = knob_x(&rt);
+        for _ in 0..60 {{
+            rt.frame(1.0 / 60.0);
+        }}
+        let on = knob_x(&rt);
+        assert!(off < mid && mid < on, "knob travels: {{off}} -> {{mid}} -> {{on}}");
+        assert!((on - off - 16.0).abs() < 0.01);
+    }}
+}}
+"#
+    )
+}
+
+/// Desktop entry point for a dual-target app: nothing but the shared `start`.
+fn render_thin_main_rs() -> String {
+    r#"//! Desktop entry point. The app itself lives in `src/app.rs` and is shared
+//! with the Android cdylib in `src/lib.rs`.
+
+#![forbid(unsafe_code)]
+
+mod app;
+mod view;
+
+pub use app::State;
+
+fn main() {
+    app::start();
+}
+"#
+    .to_string()
+}
+
+/// Android entry point: re-exports the shared core and exports `JNI_OnLoad`.
+fn render_lib_rs(pkg_name: &str) -> String {
+    format!(
+        r#"//! Android entry point. The app itself lives in `src/app.rs`, shared with the
+//! desktop binary; this file only adds the JNI hook `dev.rune.RuneActivity`
+//! calls when it loads `lib{stem}.so`.
+
+#![forbid(unsafe_code)]
+
+mod app;
+mod view;
+
+pub use app::{{State, start}};
+
+rune::android_main!(app::start);
+"#,
+        stem = pkg_name.replace('-', "_")
+    )
+}
+
 
 fn render_main_rs(title: &str) -> String {
     format!(
@@ -295,24 +509,70 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 "#;
 
-fn render_readme(pkg_name: &str, source: &RuneSource) -> String {
+fn render_readme(pkg_name: &str, source: &RuneSource, android: bool) -> String {
     let pin_note = match source {
         RuneSource::Git { rev: Some(rev), .. } => {
             let short = &rev[..rev.len().min(12)];
             format!(
-                "Pinned to Rune `dev` revision `{short}`. Update `rune` and every `[patch.crates-io]` entry together, then run `rune check --pins-only`.\n"
+                "Pinned to Rune `dev` revision `{short}`. Update `rune` and every `[patch.crates-io]` entry together, then run `rune check --pins-only`.
+"
             )
         }
         RuneSource::Git { rev: None, .. } => {
-            "Tracks Rune `dev`. Pin a specific `rev = \"<sha>\"` on `rune` and every `[patch.crates-io]` entry before shipping, then verify with `rune check --pins-only`.\n".to_string()
+            "Tracks Rune `dev`. Pin a specific `rev = \"<sha>\"` on `rune` and every `[patch.crates-io]` entry before shipping, then verify with `rune check --pins-only`.
+".to_string()
         }
         RuneSource::LocalPath(_) => {
-            "Configured against a local Rune checkout via `path` dependencies.\n".to_string()
+            "Configured against a local Rune checkout via `path` dependencies.
+".to_string()
         }
     };
 
+    let stem = pkg_name.replace('-', "_");
+    let android_note = if android {
+        format!(
+            "
+## Android
+
+Scaffolded with `rune new --android`: `src/lib.rs` exports `rune::android_main!(start)` and `AndroidManifest.xml` declares package `dev.rune.{stem}` loading `lib{stem}.so`.
+
+```sh
+rustup target add aarch64-linux-android x86_64-linux-android
+rune android build --abi x86_64   # emulator APK (arm64-v8a for a phone)
+rune android run --abi x86_64     # build + install + launch
+```
+
+Prerequisites: Android SDK + NDK (`ANDROID_HOME`), `kotlinc` with `KOTLIN_HOME`, and a JDK 17+ as `JAVA_HOME`.
+"
+        )
+    } else {
+        String::new()
+    };
+
     format!(
-        "# {pkg_name}\n\nA Rune desktop application.\n\n## Develop\n\n```sh\nrune dev\n```\n\nEdit `src/view.rs` to see live updates. Struct/state or signature changes automatically trigger a rebuild and relaunch.\n\n## Verify\n\n```sh\nrune check\ncargo test\ncargo run -- --snap preview.png --scene on\n```\n\n## Rune pin\n\n{pin_note}"
+        "# {pkg_name}
+
+A Rune desktop application.
+
+## Develop
+
+```sh
+rune dev
+```
+
+Edit `src/view.rs` to see live updates. Struct/state or signature changes automatically trigger a rebuild and relaunch.
+
+## Verify
+
+```sh
+rune check
+cargo test
+cargo run -- --snap preview.png --scene on
+```
+
+## Rune pin
+
+{pin_note}{android_note}"
     )
 }
 
